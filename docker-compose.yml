@@ -1,0 +1,24 @@
+services:
+  paper-cut-api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: paper-cut-resume-api:1.0.0
+    container_name: paper-cut-resume-api
+    ports:
+      - "8000:8000"
+    environment:
+      DB_PATH: /data/cutting.db
+    volumes:
+      - papercut-data:/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import json,urllib.request,sys; r=urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2); sys.exit(0 if json.load(r).get('status')=='ok' else 1)"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
+
+volumes:
+  papercut-data:
+    name: papercut-data
