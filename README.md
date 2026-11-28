@@ -4,10 +4,14 @@
 管理实切进度，并给出**额外起刀次数最少**的续切顺序与每条刀线的方向；
 当某件纸样因误切（外廓先于镂空切完）而脱落时，保留实切记录、指出受阻纸样并停发刀路。
 
+另支持**图稿换版迁移**：操作员提交新图稿与换版请求号，系统只沿用“线号仍存在
+且两端点未变”的实切记录；发现缺线或端点变化时整次拒绝并保留旧稿；成功后
+新图稿、实切记录与刀尖一起落库，受阻状态与续切方案按新图稿重算；同一请求号
+重复提交只返回首次结果，不产生第二份迁移记录。
+
 - 交互式文档 / 在线试发请求：`http://localhost:8000/docs`
 - 可视化演示页：`http://localhost:8000/demo`
 - 健康检查：`GET /health`
-
 ---
 
 ## 1. Docker Compose 启动
@@ -53,7 +57,7 @@ BASE_URL=http://127.0.0.1:8013 python3 scripts/smoke_test.py
 
 ---
 
-## 2. 在 /docs 演示两个关键场景
+## 2. 在 /docs 演示三个关键场景
 
 服务首次启动会自动写入内置演示图稿（9 条刀线 ≤ 14，甲乙两件共用刀线 `L2`）：
 
@@ -101,6 +105,27 @@ BASE_URL=http://127.0.0.1:8013 python3 scripts/smoke_test.py
   —— **实切记录保留在 SQLite，不回滚**；
 - `POST /api/reset`（body `{}`）清空实切进度后可重新演示。
 
+### 场景三：图稿换版迁移（成功 / 冲突回滚 / 重复请求）
+
+调用 `POST /api/demo/migration`（或浏览器直接开 `GET /api/demo/migration`）。
+脚本先造 4 条实切：`L8→8`、`L4→1`、`L1→2`、`L2→3`（刀尖 `3`），然后：
+
+1. **成功迁移**：提交「换版 B」（与演示稿拓扑一致，仅把乙件镂空 `L9` 换成
+   `L10(9–11)`）。`L8/L4/L1/L2` 四线线号仍在且端点未变 → 4 条实切全部沿用，
+   刀尖 `3` 保留，`plan` 按新图稿重算；响应 `applied=true`、
+   `carried_cut_count=4`。
+2. **冲突回滚**：提交删掉已切线 `L2` 的新稿 → `409`，
+   `details.missing_lines=["L2"]`，`ok=false`；`GET /api/state` 仍是 4 条记录、
+   刀尖 `3`，`GET /api/artworks/current` 仍是旧稿 —— **整次迁移未执行**。
+   另演示把已切线 `L1` 端点改成 `1–4` → `409`，
+   `details.endpoint_changed_lines=["L1"]`。
+3. **重复请求**：用成功那次的同一 `request_id` 再提交 → `replayed=true`，
+   原样返回首次结果，**不产生第二份迁移记录**（`GET /api/migrations/{request_id}`
+   只有一份）。
+
+也可在 `POST /api/artworks/migrate` 的 **Request body examples** 下拉里选
+「兼容换版 / 缺线冲突 / 端点变化冲突」亲手重放。
+
 ---
 
 ## 3. API 速览
@@ -112,6 +137,8 @@ BASE_URL=http://127.0.0.1:8013 python3 scripts/smoke_test.py
 | --- | --- |
 | `POST /api/artworks` | 提交/替换当前图稿（>14 条刀线返回 422） |
 | `PUT/POST /api/artworks/{id}` | 按指定 ID 提交图稿 |
+| `POST /api/artworks/migrate` | **图稿换版迁移**（请求号 + 新图稿；冲突返回 409，旧稿保留） |
+| `GET /api/migrations/{request_id}` | 按换版请求号查询迁移记录（成功 / 被拒的首次结果） |
 | `GET /api/artworks/current` | 当前图稿与共边识别结果 |
 | `GET /api/artworks/{id}` / `GET /api/artworks` | 查询图稿 / 列表 |
 | `POST /api/reports` | 上报一条实切：`line_id` + `retract_end`（收刀端） |
@@ -121,6 +148,31 @@ BASE_URL=http://127.0.0.1:8013 python3 scripts/smoke_test.py
 | `POST /api/reset` | 清空当前（或指定）图稿的实切进度 |
 | `POST/GET /api/demo/shared-edge` | 一键共边续切演示 |
 | `POST/GET /api/demo/miscut` | 一键误切受阻演示 |
+| `POST/GET /api/demo/migration` | 一键换版迁移演示（成功 / 冲突 / 重复请求） |
+
+### 换版迁移
+
+```json
+POST /api/artworks/migrate
+{
+  "request_id": "ECR-2026-0001",
+  "artwork_id": "demo",            // 可省略，默认当前稿
+  "artwork": { "lines": [...], "pieces": [...] }   // 也可平铺 lines/pieces
+}
+```
+
+规则与响应：
+
+- **只沿用**实切记录中「线号仍存在且两个端点未变」的那些；端点顺序调换
+  （`[1,2]` → `[2,1]`）不算变化。
+- 只要有一条已切实线在新稿中**缺线**或**端点变化**，整次迁移拒绝：
+  HTTP `409`，`details.kind` 区分 `missing_line / endpoint_changed`，
+  旧图稿、实切记录、刀尖全部原样保留（`preserved_old_artwork=true`）。
+- 成功时新图稿、沿用的实切记录、刀尖在**同一事务**内落库；受阻状态与新续切
+  方案按新图稿重算，响应内 `plan` 即为迁移后的续切方案。
+- 同一 `request_id` 重复提交（含并发）返回 `replayed=true` 与首次结果，不写
+  第二份迁移记录；被拒请求的重复提交同样回放首次 `409` 结果。
+- 迁移记录存 `migrations` 表，另存一份旧稿 payload 供审计/回滚。
 
 ### 图稿提交格式（字段名兼容多种常见写法）
 
@@ -224,9 +276,9 @@ workspace/
 │   ├── artwork.py    # 宽容解析、校验（14 上限）、领域模型
 │   ├── planner.py    # 最少起刀子集 DP + 受阻停发
 │   ├── status.py     # 纸样状态 / 脱落判定
-│   ├── db.py         # SQLite 表结构与读写
-│   └── seed.py       # 内置演示图稿与两个演示脚本
-├── tests/            # pytest：优化器 + HTTP 关键路径（22 用例）
+│   ├── db.py         # SQLite 表结构与读写（含换版迁移记录表）
+│   └── seed.py       # 内置演示图稿与三个演示脚本
+├── tests/            # pytest：优化器 + HTTP 关键路径（34 用例）
 ├── scripts/smoke_test.py
 ├── Dockerfile
 ├── docker-compose.yml
@@ -240,28 +292,37 @@ workspace/
 
 已在交付环境实际执行（非仅静态检查）：
 
-1. `python3 -m pytest`：**22 passed**（优化器 10 + HTTP 12），覆盖
-   共边欧拉链、接切 0 起刀、分离刀线、镂空先于外廓合龙、受阻空刀路、
-   同线重报刀尖不变、14 条上限、SQLite 跨请求持久化等。
+1. `python3 -m pytest`：**34 passed**（优化器 10 + HTTP 24），在原有 22 项之上
+   新增 12 项换版迁移用例：成功沿用、缺线整次拒绝并保留旧稿、端点变化拒绝、
+   端点顺序调换视为兼容、同请求号幂等、被拒请求重复提交回放 409、
+   受阻状态按新稿重算、缺 `request_id` 422、5 线程并发只落 1 条迁移记录、
+   迁移记录查询 404、一键演示脚本、`/api/demo/reset` 换版后恢复出厂稿等。
 2. 用 uvicorn 真实起服务后运行 `scripts/smoke_test.py`：
-   **19 项关键请求断言全部通过**（内置稿、共边演示、重报、误切闭锁、
-   记录保留、422 上限、无状态直算等）。
-3. **重启进程 + 同一个 SQLite 文件**后，实切 4 条记录、刀尖 `1`、
-   闭锁纸样 `A` 均仍在，`/api/plan` 继续返回 blocked 空刀路 ——
-   持久化与“重启续切”实测通过。
-4. `GET /docs`、`/openapi.json`、`/demo` 均实测 `200`；
-   `docker-compose.yml` 通过 YAML 解析检查。
+   **31 项关键请求断言全部通过**（原有共边 / 重报 / 误切 / 上限 / 直算，加上
+   换版成功沿用 4 条、刀尖保留、缺线与端点变化 409、冲突前后记录不变、
+   同请求号幂等、被拒请求回放等）。
+3. **重启进程 + 同一个 SQLite 文件**后：成功换版的“新图稿 + 2 条沿用实切 +
+   刀尖”仍在；被拒迁移记录仍可查询；同一请求号在新进程里再次提交仍返回
+   `replayed=true` —— 迁移与幂等跨重启持久化实测通过。
+4. `GET /docs`、`/openapi.json`、`/demo` 均实测 `200`；换版路由与 3 个
+   Request body examples 已出现在 OpenAPI schema；`docker-compose.yml` 通过
+   YAML 解析检查。
 
 ## 7. 已知限制 / 未在本环境完成项
 
-- 交付沙箱内**没有 Docker CLI / daemon**，因此 `docker compose build/up`
-  未能在该沙箱实跑；Dockerfile 基于官方 `python:3.11-slim`，启动命令与
-  已实测的 uvicorn 命令一致，依赖已在同版本 Python 3.11 环境实测安装/通过。
-  首次在目标机运行 `docker compose up --build` 即为真正的容器验证。
+- **本次交付沙箱内没有 Docker CLI / daemon**（`docker: command not found`），
+  因此 `docker compose build/up` 未能在该沙箱实跑；Dockerfile、compose 文件
+  与启动命令保持不变，已在同版本 Python 3.11 环境用真实 uvicorn 起服务并跑通
+  全部 smoke 断言。首次在目标机运行 `docker compose up -d --build` 即为真正的
+  容器验证。
+- 换版迁移目前**只支持沿用的记录**，不做“端点发生变化时自动重映射/按几何
+  等价改写”；按需求，这类情况一律整次拒绝。旧稿 payload 已存于 `migrations`
+  表，但**没有提供自动回滚接口**（回滚需再次提交旧稿或直接改库）。
 - 暂无鉴权 / 多租户；定位为工坊内网单机工具。支持多图稿记录，但
   “当前图稿”指针全局唯一（也可在请求中带 `artwork_id` 操作指定稿）。
 - 端点只有编号、不含几何坐标，因此不做几何相交/共边自动发现；共边通过
   “多件引用同一条全局线号”表达（内置稿与提交格式均如此）。
 - 受阻采用**闭锁**策略（物理脱落后补报镂空不自动解锁），需 reset / 换板；
+  换版迁移会**丢弃旧闭锁并按新图稿重算**（这是换版的预期语义）。
   若业务希望“补报齐镂空即恢复”，可把 `planner` 中合并 `blocks` 的闭锁
   改为仅用 `current_blockers`。

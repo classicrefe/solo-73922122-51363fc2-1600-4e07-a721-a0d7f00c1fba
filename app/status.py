@@ -61,3 +61,31 @@ def all_piece_statuses(art: Artwork, cut_keys: set[str]) -> list[dict[str, Any]]
 def current_blockers(art: Artwork, cut_keys: set[str]) -> list[dict[str, Any]]:
     """当前时刻满足“已脱落但镂空未切完”的纸样。"""
     return [s for s in all_piece_statuses(art, cut_keys) if s["blocked"]]
+
+
+def latch_payload(
+    art: Artwork, status: dict[str, Any], trigger_line_id: Any = None
+) -> dict[str, Any]:
+    """把一条受阻纸样状态转成写入 ``blocks`` 表的闭锁载荷。
+
+    上报与换版迁移共用，保证两边闭锁记录字段一致。
+    """
+    piece = next(
+        (
+            p
+            for p in art.pieces
+            if p.key == str(status["piece_id"]) or str(p.id) == str(status["piece_id"])
+        ),
+        None,
+    )
+    payload: dict[str, Any] = {
+        "piece_key": piece.key if piece is not None else str(status["piece_id"]),
+        "piece_id": status["piece_id"],
+        "name": status["name"],
+        "missing_hole_lines": status["missing_hole_lines"],
+        "state": status["state"],
+        "reason": "outer_complete_but_holes_unfinished",
+    }
+    if trigger_line_id is not None:
+        payload["trigger_line_id"] = trigger_line_id
+    return payload

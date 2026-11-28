@@ -44,10 +44,10 @@ app = FastAPI(
     version="1.0.0",
     openapi_tags=[
         {"name": "系统", "description": "健康检查与接口导航"},
-        {"name": "图稿", "description": "提交/查询图稿：≤14 条刀线，每件含外廓线与镂空线"},
+        {"name": "图稿", "description": "提交/查询图稿：≤14 条刀线，每件含外廓线与镂空线；支持换版迁移"},
         {"name": "实切进度", "description": "上报线号 + 收刀端，SQLite 持久化，同线重报刀尖不变"},
         {"name": "续切刀路", "description": "最少额外起刀的续切顺序与刀线方向；受阻时停发刀路"},
-        {"name": "演示场景", "description": "/docs 一键演示共边续切与误切受阻"},
+        {"name": "演示场景", "description": "/docs 一键演示共边续切、误切受阻与图稿换版迁移"},
     ],
     description=(
         "一张纸上切多件纸样，相邻两件的**共边只切一次**。\n\n"
@@ -62,12 +62,20 @@ app = FastAPI(
         "（起刀端 → 收刀端）。刀尖恰好是下一条线起点时可接切，不计起刀；"
         "尚未动刀时首刀计一次起刀。\n"
         "6. 若某件外廓已切完（脱落）但镂空未切完，**实切记录全部保留**，"
-        "查询会指出受阻纸样并停发刀路（`steps` 为空）。\n\n"
+        "查询会指出受阻纸样并停发刀路（`steps` 为空）。\n"
+        "7. **换版迁移**：`POST /api/artworks/migrate` 携带 `request_id` 与新图稿，"
+        "只沿用“线号仍存在且两端点未变”的实切记录；发现缺线或端点变化时整次拒绝"
+        "（HTTP 409），旧图稿与实切记录原样保留；成功后新图稿、实切记录与刀尖一起"
+        "落库，受阻状态与续切方案按新图稿重算。同一 `request_id` 重复提交只返回首次"
+        "结果，不产生第二份迁移记录。\n\n"
         "## 在 /docs 快速演示\n"
         "- 共边续切：依次调用 `POST /api/demo/shared-edge`（或 GET 同名路径），"
         "查看返回的最优续切刀路；\n"
         "- 误切受阻：调用 `POST /api/demo/miscut`，查看脱落但镂空未完成的甲件与"
         "停发的刀路；\n"
+        "- 图稿换版：调用 `POST /api/demo/migration`，一次演示成功迁移、冲突回滚与"
+        "重复请求幂等；也可在 `POST /api/artworks/migrate` 的 Request body examples"
+        " 中选「兼容换版 / 缺线冲突 / 端点变化冲突」亲手重放；\n"
         "- 可在 `POST /api/reports` 的 **Request body examples** 中选择"
         "「正常上报 / 同线重报 / 误切最后一刀」亲手重放。\n\n"
         "另有可视化演示页 [`/demo`](/demo)。"
@@ -114,8 +122,11 @@ def root():
             "resume_plan": "GET /api/plan  (也支持 POST /api/plan 直算)",
             "state": "GET /api/state",
             "reset": "POST /api/reset",
+            "migrate_artwork": "POST /api/artworks/migrate",
+            "migration_record": "GET /api/migrations/{request_id}",
             "demo_shared_edge": "POST|GET /api/demo/shared-edge",
             "demo_miscut": "POST|GET /api/demo/miscut",
+            "demo_migration": "POST|GET /api/demo/migration",
         },
         "aliases": [
             "/artwork", "/artworks", "/report", "/reports", "/cut",
@@ -172,6 +183,14 @@ _DEMO_HTML = """<!doctype html>
     <button class="secondary" onclick="callApi('POST','/api/reset',{},'miscut-out')">重置实切进度</button>
   </section>
   <section class="card full">
+    <h2>③ 图稿换版迁移 <span class="pill ok">兼容沿用</span><span class="pill bad">冲突整次拒绝</span></h2>
+    <p class="muted">操作员提交新图稿与换版请求号。系统只沿用「线号仍存在且两端点未变」的实切记录；
+    缺线或端点变化时整次拒绝并保留旧稿。成功后新稿、实切记录、刀尖一起落库，
+    受阻状态与续切方案按新稿重算；同一请求号重复提交只返回首次结果。</p>
+    <button onclick="runDemo('migration', this)">运行换版迁移脚本</button>
+    <button class="secondary" onclick="callApi('POST','/api/artworks/migrate',null,'out')">打开 /docs 手填换版请求</button>
+  </section>
+  <section class="card full">
     <h2>刀路步骤（最近一次 /api/plan 可视化）</h2>
     <div id="steps"><span class="muted">尚未查询。</span></div>
   </section>
@@ -199,7 +218,7 @@ async function runDemo(name, btn){
     const j=await r.json();
     document.getElementById('out').textContent=
       'POST /api/demo/'+name+'  →  HTTP '+r.status+'\\n\\n'+JSON.stringify(j,null,2);
-    renderSteps(j.plan);
+    renderSteps(j.plan || j.final_plan);
   }finally{btn.disabled=false;}
 }
 function renderSteps(p){

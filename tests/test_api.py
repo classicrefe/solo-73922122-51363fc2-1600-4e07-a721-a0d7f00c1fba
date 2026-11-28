@@ -189,3 +189,258 @@ def test_persistence_between_requests(client):
     tip = conn.execute("SELECT tip_key FROM tip_state").fetchone()[0]
     conn.close()
     assert n == 1 and tip == "8"
+
+
+# --------------------------------------------------------------------------- #
+# 图稿换版迁移
+# --------------------------------------------------------------------------- #
+
+def _new_artwork_b_endpoint_variant(lines=None, pieces=None):
+    from app.seed import MIGRATION_ARTWORK_B
+    import copy
+    art = copy.deepcopy(MIGRATION_ARTWORK_B)
+    if lines is not None:
+        art["lines"] = lines
+    if pieces is not None:
+        art["pieces"] = pieces
+    return art
+
+
+def _seed_progress(client):
+    """切过 L8(8)、L4(1)、L1(2)、L2(3)，刀尖停在 3。"""
+    for line_id, end in [("L8", 8), ("L4", 1), ("L1", 2), ("L2", 3)]:
+        assert client.post("/api/reports",
+                           json={"line_id": line_id, "retract_end": end}).status_code == 200
+
+
+def test_migration_success_carries_compatible_cuts(client):
+    _seed_progress(client)
+    art = _new_artwork_b_endpoint_variant()
+    r = client.post("/api/artworks/migrate",
+                    json={"request_id": "ECR-1", "artwork": art})
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["applied"] is True and body["request_id"] == "ECR-1"
+    assert body["carried_cut_count"] == 4
+    assert {c["line_id"] for c in body["carried_cuts"]} == {"L8", "L4", "L1", "L2"}
+    assert body["current_tip"] == 3
+    assert body["plan"]["blocked"] is False
+    # 新图稿已写入：L10 取代 L9
+    cur = client.get("/api/artworks/current").json()
+    line_ids = [ln["line_id"] for ln in cur["lines"]]
+    assert "L10" in line_ids and "L9" not in line_ids
+    # 进度按新稿保留
+    state = client.get("/api/state").json()
+    assert state["cut_count"] == 4
+    assert state["current_tip"] == 3
+
+
+def test_migration_rejects_missing_line_and_preserves_old(client):
+    _seed_progress(client)
+    before = client.get("/api/state").json()
+    before_art = client.get("/api/artworks/current").json()
+
+    lines = [ln for ln in _new_artwork_b_endpoint_variant()["lines"]
+             if ln["id"] != "L2"]
+    r = client.post("/api/artworks/migrate", json={
+        "request_id": "ECR-BAD-1",
+        "artwork": {"lines": lines, "pieces": [
+            {"id": "A", "name": "甲件",
+             "outer_lines": ["L1", "L3", "L4"], "hole_lines": ["L8"]},
+            {"id": "B", "name": "乙件",
+             "outer_lines": ["L5", "L6", "L7"], "hole_lines": ["L10"]},
+        ]},
+    })
+    assert r.status_code == 409, r.text
+    det = r.json()["details"]
+    assert det["rejected"] is True and det["preserved_old_artwork"] is True
+    assert "L2" in det["missing_lines"]
+
+    # 旧稿与全部实切记录原样保留
+    after = client.get("/api/state").json()
+    after_art = client.get("/api/artworks/current").json()
+    assert after["cut_count"] == before["cut_count"] == 4
+    assert after["current_tip"] == before["current_tip"] == 3
+    assert after_art["name"] == before_art["name"]
+    assert "L9" in [ln["line_id"] for ln in after_art["lines"]]
+
+
+def test_migration_rejects_endpoint_change(client):
+    _seed_progress(client)
+    lines = _new_artwork_b_endpoint_variant()["lines"]
+    # 把已切线 L1 端点从 [1,2] 改为 [1,4]
+    lines = [{"id": "L1", "endpoints": [1, 4]} if ln["id"] == "L1" else ln
+             for ln in lines]
+    r = client.post("/api/artworks/migrate", json={
+        "request_id": "ECR-BAD-2",
+        "artwork": {"lines": lines, "pieces": [
+            {"id": "A", "name": "甲件",
+             "outer_lines": ["L1", "L2", "L3", "L4"], "hole_lines": ["L8"]},
+            {"id": "B", "name": "乙件",
+             "outer_lines": ["L2", "L5", "L6", "L7"], "hole_lines": ["L10"]},
+        ]},
+    })
+    assert r.status_code == 409, r.text
+    det = r.json()["details"]
+    assert "L1" in det["endpoint_changed_lines"]
+    conflicts = [c for c in det["conflicts"] if c["line_id"] == "L1"]
+    assert conflicts[0]["kind"] == "endpoint_changed"
+    assert sorted(conflicts[0]["new_endpoints"]) == [1, 4]
+    state = client.get("/api/state").json()
+    assert state["cut_count"] == 4 and state["current_tip"] == 3
+
+
+def test_migration_endpoint_order_swap_is_compatible(client):
+    """端点顺序调换（1,2 -> 2,1）不算变化，记录应沿用。"""
+    client.post("/api/reports", json={"line_id": "L1", "retract_end": 2})
+    lines = [{"id": "L1", "endpoints": [2, 1]}]
+    lines += [{"id": "X", "endpoints": [3, 4]}]
+    r = client.post("/api/artworks/migrate", json={
+        "request_id": "ECR-SWAP",
+        "artwork": {"lines": lines,
+                    "pieces": [{"id": "P", "outer_lines": ["L1", "X"]}]},
+    })
+    assert r.status_code == 200, r.text
+    assert r.json()["carried_cut_count"] == 1
+    assert r.json()["current_tip"] == 2
+
+
+def test_migration_duplicate_request_is_idempotent(client):
+    _seed_progress(client)
+    art = _new_artwork_b_endpoint_variant()
+    payload = {"request_id": "ECR-DUP", "artwork": art}
+    r1 = client.post("/api/artworks/migrate", json=payload)
+    assert r1.status_code == 200
+    # 再提交一次（内容故意换成会冲突的稿，也应直接返回首次结果）
+    payload2 = dict(payload)
+    payload2["artwork"] = {"lines": [{"id": "Z", "endpoints": [90, 91]}],
+                            "pieces": []}
+    r2 = client.post("/api/artworks/migrate", json=payload2)
+    assert r2.status_code == 200
+    b2 = r2.json()
+    assert b2["replayed"] is True and b2["duplicate_request"] is True
+    assert b2["request_id"] == "ECR-DUP"
+    assert b2["carried_cut_count"] == 4
+    # 查询迁移记录：同一请求号只有一份
+    rec = client.get("/api/migrations/ECR-DUP")
+    assert rec.status_code == 200
+    assert rec.json()["request_id"] == "ECR-DUP"
+    # 当前图稿仍是首次迁移结果，没被第二次的冲突稿覆盖
+    cur = client.get("/api/artworks/current").json()
+    assert "L10" in [ln["line_id"] for ln in cur["lines"]]
+    assert client.get("/api/state").json()["cut_count"] == 4
+
+
+def test_migration_recomputes_blocked_state(client):
+    # 先切完甲件外廓导致受阻
+    client.post("/api/demo/miscut")
+    before = client.get("/api/state").json()
+    assert any(b["piece_id"] == "A" for b in before["latched_blocks"])
+
+    # 换版：给甲件补一条已切镂空？此处仅验证受阻按新稿保留（L8 仍未切）
+    art = _new_artwork_b_endpoint_variant()
+    r = client.post("/api/artworks/migrate",
+                    json={"request_id": "ECR-BLOCK", "artwork": art})
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["blocked"] is True
+    assert body["plan"]["steps"] == []
+    assert any(b["piece_id"] == "A" for b in body["plan"]["blocked_pieces"])
+
+
+def test_migration_requires_request_id(client):
+    r = client.post("/api/artworks/migrate", json={"artwork": {
+        "lines": [{"id": "A", "endpoints": [1, 2]}], "pieces": []}})
+    assert r.status_code == 422
+    assert "request_id" in r.json()["error"]
+
+
+def test_migration_demo_endpoint(client):
+    r = client.post("/api/demo/migration")
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["migration_success"]["applied"] is True
+    assert body["conflict_rejected"]["status"] == 409
+    assert body["endpoint_conflict_rejected"]["status"] == 409
+    assert body["duplicate_request_replay"]["replayed"] is True
+    assert (body["state_before_conflict"]["cut_count"]
+            == body["state_after_conflict"]["cut_count"] == 4)
+
+
+def test_migration_unknown_request_id_404(client):
+    assert client.get("/api/migrations/NOPE").status_code == 404
+
+
+def test_migration_rejected_request_replay_is_stable(client):
+    """被拒请求重复提交：仍返回 409，且回放首次拒绝结果，不重新计算。"""
+    _seed_progress(client)
+    lines = [ln for ln in _new_artwork_b_endpoint_variant()["lines"]
+             if ln["id"] != "L2"]
+    bad = {"request_id": "ECR-REJ", "artwork": {"lines": lines, "pieces": [
+        {"id": "A", "name": "甲件",
+         "outer_lines": ["L1", "L3", "L4"], "hole_lines": ["L8"]},
+        {"id": "B", "name": "乙件",
+         "outer_lines": ["L5", "L6", "L7"], "hole_lines": ["L10"]},
+    ]}}
+    r1 = client.post("/api/artworks/migrate", json=bad)
+    assert r1.status_code == 409
+    # 第二次用一个“已修好”的新稿，同样带同一请求号：必须原样回放拒绝
+    fixed = {"request_id": "ECR-REJ",
+             "artwork": _new_artwork_b_endpoint_variant()}
+    r2 = client.post("/api/artworks/migrate", json=fixed)
+    assert r2.status_code == 409
+    det = r2.json()["details"]
+    assert det["replayed"] is True and det["rejected"] is True
+    assert "L2" in det["missing_lines"]
+    # 图稿没被“已修好”的稿覆盖
+    cur = client.get("/api/artworks/current").json()
+    assert "L9" in [ln["line_id"] for ln in cur["lines"]]
+    rec = client.get("/api/migrations/ECR-REJ").json()
+    assert rec["record_status"] == "rejected"
+
+
+def test_migration_concurrent_same_request_id_single_record(client):
+    """并发/连续重复提交同一请求号：只应产生一份迁移记录。"""
+    import threading
+    _seed_progress(client)
+    art = _new_artwork_b_endpoint_variant()
+    payload = {"request_id": "ECR-RACE", "artwork": art}
+    results = []
+
+    def fire():
+        results.append(client.post("/api/artworks/migrate", json=payload))
+
+    threads = [threading.Thread(target=fire) for _ in range(5)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert all(r.status_code == 200 for r in results)
+    assert sum(1 for r in results if not r.json()["replayed"]) == 1
+    assert sum(1 for r in results if r.json()["replayed"]) == 4
+
+    # 直接数迁移表：该请求号恰好一行
+    import sqlite3
+    from app import db
+    conn = sqlite3.connect(db._DB_PATH)
+    n = conn.execute(
+        "SELECT COUNT(*) FROM migrations WHERE request_id='ECR-RACE'"
+    ).fetchone()[0]
+    conn.close()
+    assert n == 1
+    # 实切记录没有被重复插入
+    state = client.get("/api/state").json()
+    assert state["cut_count"] == 4
+
+
+def test_demo_reset_restores_seed_after_migration(client):
+    client.post("/api/demo/migration")          # 默认稿被换成“换版 B”
+    assert "L10" in [ln["line_id"]
+                     for ln in client.get("/api/artworks/current").json()["lines"]]
+    r = client.post("/api/demo/reset")
+    assert r.status_code == 200
+    cur = client.get("/api/artworks/current").json()
+    ids = [ln["line_id"] for ln in cur["lines"]]
+    assert ids == ["L1", "L2", "L3", "L4", "L5", "L6", "L7", "L8", "L9"]
+    assert client.get("/api/state").json()["cut_count"] == 0

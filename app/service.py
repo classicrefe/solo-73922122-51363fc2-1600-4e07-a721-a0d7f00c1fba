@@ -14,7 +14,7 @@ from .artwork import (
     unwrap_body,
 )
 from .planner import optimize_plan
-from .status import all_piece_statuses, current_blockers
+from .status import all_piece_statuses, current_blockers, latch_payload
 
 
 class NotFound(LookupError):
@@ -104,19 +104,9 @@ def report_cut(body: dict[str, Any]) -> dict[str, Any]:
         progress = db.get_progress(art.id)
         known_piece_keys = {str(b.get("piece_key")) for b in progress["blocks"]}
         for s in blockers:
-            p = next(p for p in art.pieces if str(p.id) == str(s["piece_id"]) or p.key == str(s["piece_id"]))
-            if p.key not in known_piece_keys:
-                new_latched.append(
-                    {
-                        "piece_key": p.key,
-                        "piece_id": s["piece_id"],
-                        "name": s["name"],
-                        "missing_hole_lines": s["missing_hole_lines"],
-                        "state": s["state"],
-                        "reason": "outer_complete_but_holes_unfinished",
-                        "trigger_line_id": line.id,
-                    }
-                )
+            payload = latch_payload(art, s, trigger_line_id=line.id)
+            if payload["piece_key"] not in known_piece_keys:
+                new_latched.append(payload)
         if new_latched:
             db.latch_blocks(art.id, new_latched)
 
@@ -239,6 +229,278 @@ def reset(artwork_id: str | None = None) -> dict[str, Any]:
     art = load_artwork(artwork_id)
     deleted = db.reset_progress(art.id)
     return {"ok": True, "artwork_id": art.id, "reset": True, "deleted": deleted}
+
+
+# --------------------------------------------------------------------------- #
+# 图稿换版迁移
+# --------------------------------------------------------------------------- #
+
+_REQUEST_ID_KEYS = (
+    "request_id", "change_request_id", "migration_id", "migration_request_id",
+    "request_no", "换版请求号", "请求号", "换版单号",
+)
+_NEW_ARTWORK_KEYS = (
+    "artwork", "new_artwork", "new_design", "design", "graph",
+    "新图稿", "图稿", "data", "payload",
+)
+
+
+class MigrationConflict(Exception):
+    """新图稿与现有实切记录不兼容，整次迁移被拒。"""
+
+    def __init__(self, message: str, details: dict[str, Any]):
+        super().__init__(message)
+        self.message = message
+        self.details = details
+
+
+def _endpoint_pair(art: Artwork, line_key: str) -> tuple[Any, Any] | None:
+    ln = art.line_by_key.get(line_key)
+    if ln is None:
+        return None
+    return (ln.u_key, ln.v_key)
+
+
+def canonical_payload(art: Artwork) -> dict[str, Any]:
+    """把已解析图稿序列化成干净的规范图稿载荷（不含请求包装字段）。"""
+    return {
+        "id": art.id,
+        "name": art.name,
+        "lines": [{"id": ln.id, "endpoints": [ln.u, ln.v]} for ln in art.lines],
+        "pieces": [
+            {
+                "id": p.id,
+                "name": p.name,
+                "outer_lines": [art.line_by_key[k].id for k in p.outer_keys],
+                "hole_lines": [art.line_by_key[k].id for k in p.hole_keys],
+            }
+            for p in art.pieces
+        ],
+    }
+
+
+def migrate_artwork(body: Any) -> dict[str, Any]:
+    """把当前图稿换版为新图稿，并迁移仍然兼容的实切记录。
+
+    规则：
+    - 只沿用“线号仍存在且两个端点未变（顺序不限）”的实切记录；
+    - 只要有一条实切记录缺线或端点变化，整次迁移拒绝，旧稿与进度原样保留；
+    - 成功后新图稿、可沿用的实切记录、刀尖一起落库，受阻状态按新图稿重算；
+    - 同一 ``request_id`` 重复提交只返回首次结果，不产生第二份迁移记录。
+    """
+    if not isinstance(body, dict):
+        raise ArtworkError("换版请求体必须是 JSON 对象")
+
+    request_id_raw = first_key(body, _REQUEST_ID_KEYS)
+    if request_id_raw is None or str(request_id_raw).strip() == "":
+        raise ArtworkError(
+            "换版请求缺少 request_id（换版请求号）",
+            [{"missing_field": "request_id"}],
+        )
+    request_id = str(request_id_raw).strip()
+
+    # 幂等：先查请求号，命中则原样返回首次结果（含被拒/成功），不再写库。
+    existing = db.get_migration(request_id)
+    if existing is not None:
+        original = existing["response"]
+        replay = dict(original)
+        replay.update(
+            ok=original.get("ok", True),
+            replayed=True,
+            duplicate_request=True,
+            idempotent_replay=True,
+            request_id=request_id,
+            message="该换版请求号已处理过，返回首次结果（未产生新的迁移记录）。",
+        )
+        replay["original_message"] = original.get("message")
+        return replay
+
+    # 目标图稿：沿用当前稿的 ID（换版替换同一张图稿），也可显式指定。
+    explicit_aid = first_key(body, _ART_ID_KEYS)
+    if isinstance(explicit_aid, (dict, list)):
+        explicit_aid = None
+    target_aid = (
+        str(explicit_aid) if explicit_aid is not None
+        else db.get_current_artwork_id()
+    )
+    old_art = load_artwork(target_aid)
+    target_aid = old_art.id
+    old_progress = db.get_progress(target_aid)
+
+    new_payload = first_key(body, _NEW_ARTWORK_KEYS)
+    if new_payload is None:
+        # 允许图稿字段直接平铺在请求体里
+        new_payload = body
+    new_art = parse_artwork(new_payload, artwork_id=target_aid)
+
+    # ---- 逐条比对实切记录 ----
+    carried: list[dict[str, Any]] = []
+    conflicts: list[dict[str, Any]] = []
+    old_index = {ln.key: i for i, ln in enumerate(old_art.lines)}
+    for cut in old_progress["cuts"]:
+        lk = cut["line_key"]
+        old_pair = _endpoint_pair(old_art, lk)
+        new_pair = _endpoint_pair(new_art, lk)
+        old_line = old_art.line_by_key.get(lk)
+        line_id = old_line.id if old_line is not None else lk
+
+        if new_pair is None:
+            conflicts.append(
+                {
+                    "kind": "missing_line",
+                    "line_id": line_id,
+                    "old_endpoints": list(old_pair) if old_pair else None,
+                    "reason": "新图稿中已没有该线号",
+                }
+            )
+            continue
+        if old_pair is not None and set(old_pair) != set(new_pair):
+            conflicts.append(
+                {
+                    "kind": "endpoint_changed",
+                    "line_id": line_id,
+                    "old_endpoints": [old_art.endpoint_value(k) for k in old_pair],
+                    "new_endpoints": [new_art.endpoint_value(k) for k in new_pair],
+                    "reason": "该线号的两个端点发生变化",
+                }
+            )
+            continue
+
+        # 收刀端必须是新图稿里该线的端点（端点未变时必然成立）
+        if cut["retract_key"] not in (new_pair[0], new_pair[1]):
+            conflicts.append(
+                {
+                    "kind": "endpoint_changed",
+                    "line_id": line_id,
+                    "old_endpoints": [old_art.endpoint_value(k) for k in old_pair] if old_pair else None,
+                    "new_endpoints": [new_art.endpoint_value(k) for k in new_pair],
+                    "reason": "该线的收刀端已不是新图稿中的端点",
+                }
+            )
+            continue
+
+        new_line = new_art.line_by_key[lk]
+        carried.append(
+            {
+                "line_key": lk,
+                "line_id": new_line.id,
+                "retract_key": cut["retract_key"],
+                "retract_value": new_art.endpoint_value(cut["retract_key"]),
+                "report_count": cut["report_count"],
+                "first_reported_at": cut["first_reported_at"],
+                "last_reported_at": cut["last_reported_at"],
+            }
+        )
+
+    if conflicts:
+        missing = [c["line_id"] for c in conflicts if c["kind"] == "missing_line"]
+        changed = [c["line_id"] for c in conflicts if c["kind"] == "endpoint_changed"]
+        parts = []
+        if missing:
+            parts.append(f"缺线 {missing}")
+        if changed:
+            parts.append(f"端点变化 {changed}")
+        message = (
+            "换版被拒绝：" + "；".join(parts)
+            + "。整次迁移未执行，旧图稿与全部实切记录保持原样。"
+        )
+        rejected_response: dict[str, Any] = {
+            "ok": False,
+            "applied": False,
+            "rejected": True,
+            "replayed": False,
+            "duplicate_request": False,
+            "request_id": request_id,
+            "artwork_id": target_aid,
+            "from_artwork": old_art.id,
+            "preserved_old_artwork": True,
+            "conflict_count": len(conflicts),
+            "missing_lines": missing,
+            "endpoint_changed_lines": changed,
+            "conflicts": conflicts,
+            "message": message,
+        }
+        db.record_rejected_migration(
+            request_id=request_id,
+            artwork_id=target_aid,
+            from_artwork=old_art.id,
+            response=rejected_response,
+        )
+        raise MigrationConflict(message, rejected_response)
+
+    # ---- 刀尖：端点仍存在于新图稿则沿用 ----
+    old_tip_key = old_progress["tip_key"]
+    tip_key = old_tip_key if old_tip_key in new_art.vertex_value else None
+    tip_value = new_art.endpoint_value(tip_key) if tip_key is not None else None
+
+    # ---- 受阻状态按新图稿重算（不沿用旧闭锁） ----
+    carried_cut_keys = {c["line_key"] for c in carried}
+    recomputed_blockers = current_blockers(new_art, carried_cut_keys)
+    new_blocks = [
+        latch_payload(new_art, s) for s in recomputed_blockers
+    ]
+
+    # 迁移后的续切方案在落库前算好，与迁移记录一次写入，
+    # 避免并发重复请求读到“缺 plan”的中间态。
+    plan = optimize_plan(
+        new_art,
+        carried_cut_keys,
+        tip_key,
+        latched_blockers=new_blocks,
+    )
+    plan["persisted"] = True
+
+    response: dict[str, Any] = {
+        "ok": True,
+        "applied": True,
+        "rejected": False,
+        "replayed": False,
+        "duplicate_request": False,
+        "request_id": request_id,
+        "artwork_id": new_art.id,
+        "from_artwork": old_art.id,
+        "from_artwork_name": old_art.name,
+        "artwork": new_art.to_summary(),
+        "carried_cut_count": len(carried),
+        "carried_cuts": carried,
+        "dropped_cut_count": 0,
+        "current_tip": plan["current_tip"],
+        "tip": plan["current_tip"],
+        "tip_before_plan": tip_value,
+        "blocked": plan["blocked"],
+        "blocked_pieces": plan["blocked_pieces"],
+        "recomputed_blocks": new_blocks,
+        "plan": plan,
+        "message": (
+            f"换版成功：沿用 {len(carried)} 条实切记录"
+            + ("；按新图稿重算后存在受阻纸样，停发刀路。"
+               if plan["blocked"] else "；刀路已按新图稿更新。")
+        ),
+    }
+
+    applied = db.apply_migration(
+        request_id=request_id,
+        artwork_id=new_art.id,
+        from_artwork=old_art.id,
+        payload=canonical_payload(new_art),
+        name=new_art.name,
+        carried_cuts=carried,
+        tip_key=tip_key,
+        tip_value=tip_value,
+        blocks=new_blocks,
+        response=response,
+    )
+
+    if applied.get("replayed"):
+        # 并发下被同请求号抢先写入：返回先落地的那份结果
+        original = dict(applied["response"])
+        original.update(replayed=True, duplicate_request=True,
+                        idempotent_replay=True)
+        original["original_message"] = original.get("message")
+        original["message"] = "该换版请求号已处理过，返回首次结果（未产生新的迁移记录）。"
+        return original
+
+    return response
 
 
 # --------------------------------------------------------------------------- #

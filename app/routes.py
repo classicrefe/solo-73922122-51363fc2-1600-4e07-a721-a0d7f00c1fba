@@ -11,6 +11,8 @@ from . import service
 from .artwork import ArtworkError
 from .seed import (
     DEFAULT_ARTWORK_ID,
+    restore_seed_artwork,
+    run_migration_demo,
     run_miscut_demo,
     run_shared_edge_demo,
 )
@@ -88,6 +90,133 @@ def create_artwork(
     except ArtworkError as e:
         return _error(422, e.message, e.details)
     return {"ok": True, "artwork": art.to_summary()}
+
+
+# --------------------------------------------------------------------------- #
+# 图稿换版迁移
+# --------------------------------------------------------------------------- #
+
+_MIGRATE_EXAMPLE = {
+    "request_id": "ECR-2026-0001",
+    "artwork": {
+        "id": "default",
+        "name": "双件共边演示图稿 · 换版 B",
+        "lines": [
+            {"id": "L1", "endpoints": [1, 2]},
+            {"id": "L2", "endpoints": [2, 3]},    # 端点未变，实切记录可沿用
+            {"id": "L3", "endpoints": [3, 4]},
+            {"id": "L4", "endpoints": [4, 1]},
+            {"id": "L5", "endpoints": [2, 5]},
+            {"id": "L6", "endpoints": [5, 6]},
+            {"id": "L7", "endpoints": [6, 3]},
+            {"id": "L8", "endpoints": [7, 8]},
+            {"id": "L10", "endpoints": [9, 11]},  # 新镂空替换 L9
+        ],
+        "pieces": [
+            {"id": "A", "name": "甲件",
+             "outer_lines": ["L1", "L2", "L3", "L4"], "hole_lines": ["L8"]},
+            {"id": "B", "name": "乙件",
+             "outer_lines": ["L2", "L5", "L6", "L7"], "hole_lines": ["L10"]},
+        ],
+    },
+}
+
+
+@router.post(
+    "/api/artworks/migrate", tags=["图稿"],
+    summary="图稿换版迁移：只沿用端点未变的实切记录，冲突则整次拒绝并保留旧稿",
+)
+def migrate_artwork(
+    payload: dict[str, Any] = Body(
+        ...,
+        openapi_examples={
+            "compatible": {
+                "summary": "兼容换版：线号/端点不变的实切记录被沿用",
+                "value": _MIGRATE_EXAMPLE,
+            },
+            "conflict_missing_line": {
+                "summary": "冲突：新图稿删掉了已切线 L2（整次拒绝，旧稿保留）",
+                "value": {
+                    "request_id": "ECR-2026-0002",
+                    "artwork": {
+                        "lines": [
+                            {"id": "L1", "endpoints": [1, 2]},
+                            {"id": "L3", "endpoints": [3, 4]},
+                            {"id": "L4", "endpoints": [4, 1]},
+                            {"id": "L5", "endpoints": [2, 5]},
+                            {"id": "L6", "endpoints": [5, 6]},
+                            {"id": "L7", "endpoints": [6, 3]},
+                            {"id": "L8", "endpoints": [7, 8]},
+                            {"id": "L9", "endpoints": [9, 10]},
+                        ],
+                        "pieces": [
+                            {"id": "A", "name": "甲件",
+                             "outer_lines": ["L1", "L3", "L4"], "hole_lines": ["L8"]},
+                            {"id": "B", "name": "乙件",
+                             "outer_lines": ["L5", "L6", "L7"], "hole_lines": ["L9"]},
+                        ],
+                    },
+                },
+            },
+            "conflict_endpoint_changed": {
+                "summary": "冲突：新图稿把已切线 L1 的端点改成 1–4（整次拒绝）",
+                "value": {
+                    "request_id": "ECR-2026-0003",
+                    "artwork": {
+                        "lines": [
+                            {"id": "L1", "endpoints": [1, 4]},
+                            {"id": "L2", "endpoints": [2, 3]},
+                            {"id": "L3", "endpoints": [3, 4]},
+                            {"id": "L4", "endpoints": [4, 1]},
+                            {"id": "L5", "endpoints": [2, 5]},
+                            {"id": "L6", "endpoints": [5, 6]},
+                            {"id": "L7", "endpoints": [6, 3]},
+                            {"id": "L8", "endpoints": [7, 8]},
+                            {"id": "L9", "endpoints": [9, 10]},
+                        ],
+                        "pieces": [
+                            {"id": "A", "name": "甲件",
+                             "outer_lines": ["L1", "L2", "L3", "L4"], "hole_lines": ["L8"]},
+                            {"id": "B", "name": "乙件",
+                             "outer_lines": ["L2", "L5", "L6", "L7"], "hole_lines": ["L9"]},
+                        ],
+                    },
+                },
+            },
+        },
+    )
+):
+    try:
+        result = service.migrate_artwork(payload)
+    except service.MigrationConflict as e:
+        return _error(409, e.message, e.details)
+    except ArtworkError as e:
+        return _error(422, e.message, e.details)
+    except service.NotFound as e:
+        return _error(404, str(e))
+    # 同请求号重放首次的“被拒”结果时，仍以 409 返回
+    if result.get("rejected") is True:
+        return JSONResponse(
+            status_code=409,
+            content={
+                "ok": False, "error": result.get("message"),
+                "detail": result.get("message"), "details": result,
+            },
+        )
+    return result
+
+
+@router.get("/api/migrations/{request_id}", tags=["图稿"],
+            summary="按换版请求号查询迁移记录（成功或被拒的首次结果）")
+def get_migration(request_id: str):
+    rec = service.db.get_migration(request_id)
+    if rec is None:
+        return _error(404, f"没有找到换版请求号 {request_id!r} 的迁移记录")
+    body = dict(rec["response"])
+    body["record_status"] = rec["status"]
+    body["recorded_at"] = rec["created_at"]
+    body["from_artwork"] = rec["from_artwork"]
+    return body
 
 
 @router.put("/api/artworks/{artwork_id}", tags=["图稿"], summary="按指定 ID 提交/替换图稿")
@@ -240,8 +369,22 @@ def demo_miscut_get():
     return run_miscut_demo()
 
 
-@router.post("/api/demo/reset", tags=["演示场景"], summary="把默认演示稿恢复到全新未切状态")
+@router.post("/api/demo/migration", tags=["演示场景"],
+             summary="演示三：图稿换版迁移——成功沿用 / 冲突整次拒绝回滚 / 同号重复提交幂等")
+def demo_migration_post():
+    return run_migration_demo()
+
+
+@router.get("/api/demo/migration", tags=["演示场景"],
+            summary="演示三（GET 版）")
+def demo_migration_get():
+    return run_migration_demo()
+
+
+@router.post("/api/demo/reset", tags=["演示场景"],
+             summary="把默认演示稿恢复成出厂图稿并清空实切进度")
 def demo_reset():
+    restore_seed_artwork()
     return service.reset(DEFAULT_ARTWORK_ID)
 
 

@@ -91,6 +91,62 @@ def main() -> None:
     s, p2 = call("GET", "/api/plan")
     check("再次查询仍受阻且无刀路", p2["blocked"] is True and p2["steps"] == [])
 
+    # ---- 图稿换版迁移 ----
+    from_mig = call("POST", "/api/demo/migration")
+    s, d = from_mig
+    check("换版演示脚本 200", s == 200)
+    ok = d["migration_success"]
+    check("成功换版沿用 4 条实切记录", ok["applied"] is True and ok["carried_cut_count"] == 4)
+    check("换版后刀尖仍为 3", ok["current_tip"] == 3)
+    check("冲突换版被拒（缺线 L2）",
+          d["conflict_rejected"]["status"] == 409
+          and "L2" in d["conflict_rejected"]["details"]["missing_lines"])
+    check("冲突前后实切记录不变",
+          d["state_before_conflict"]["cut_count"] == d["state_after_conflict"]["cut_count"] == 4)
+    check("同请求号重复提交幂等", d["duplicate_request_replay"]["replayed"] is True)
+    check("端点变化冲突被拒",
+          d["endpoint_conflict_rejected"]["status"] == 409
+          and "L1" in d["endpoint_conflict_rejected"]["details"]["endpoint_changed_lines"])
+
+    # 手写一次换版：缺线应整次拒绝，旧稿仍为 9 条线
+    call("POST", "/api/demo/shared-edge")  # 该脚本会先把默认稿恢复成出厂 9 条线
+    call("POST", "/api/reset", {})
+    call("POST", "/api/reports", {"line_id": "L2", "retract_end": 3})
+    bad = {
+        "request_id": "SMOKE-BAD-1",
+        "artwork": {
+            # 出厂稿 9 条线中删掉已切的 L2
+            "lines": [
+                {"id": "L1", "endpoints": [1, 2]},
+                {"id": "L3", "endpoints": [3, 4]},
+                {"id": "L4", "endpoints": [4, 1]},
+                {"id": "L5", "endpoints": [2, 5]},
+                {"id": "L6", "endpoints": [5, 6]},
+                {"id": "L7", "endpoints": [6, 3]},
+                {"id": "L8", "endpoints": [7, 8]},
+                {"id": "L9", "endpoints": [9, 10]},
+            ],
+            "pieces": [
+                {"id": "A", "name": "甲件",
+                 "outer_lines": ["L1", "L3", "L4"], "hole_lines": ["L8"]},
+                {"id": "B", "name": "乙件",
+                 "outer_lines": ["L5", "L6", "L7"], "hole_lines": ["L9"]},
+            ],
+        },
+    }
+    s, e = call("POST", "/api/artworks/migrate", bad, allow_fail=True)
+    check("手写缺线换版 409", s == 409)
+    check("拒绝结果指出缺线 L2",
+          "L2" in e["details"]["missing_lines"], str(e.get("details")))
+    s, cur = call("GET", "/api/artworks/current")
+    check("旧图稿保留（仍为 9 条线）", cur["line_count"] == 9)
+    s, st = call("GET", "/api/state")
+    check("冲突后实切记录保留", st["cut_count"] == 1)
+
+    # 同请求号再次提交：回放首次拒绝结果
+    s, e2 = call("POST", "/api/artworks/migrate", bad, allow_fail=True)
+    check("缺线请求重复提交仍 409 且回放", s == 409 and e2["details"]["replayed"] is True)
+
     # ---- 14 条上限 ----
     body = {"lines": [{"id": i, "endpoints": [2 * i - 1, 2 * i]} for i in range(1, 16)]}
     s, e = call("POST", "/api/artworks", body, allow_fail=True)

@@ -61,6 +61,15 @@ CREATE TABLE IF NOT EXISTS blocks (
     created_at TEXT NOT NULL,
     PRIMARY KEY (artwork_id, piece_key)
 );
+CREATE TABLE IF NOT EXISTS migrations (
+    request_id       TEXT PRIMARY KEY,
+    artwork_id       TEXT NOT NULL,
+    from_artwork     TEXT,
+    status           TEXT NOT NULL,
+    response         TEXT NOT NULL,
+    previous_payload TEXT,
+    created_at       TEXT NOT NULL
+);
 """
 
 
@@ -326,6 +335,199 @@ def latch_blocks(artwork_id: str, blocks: list[dict[str, Any]]) -> None:
                 (artwork_id, pkey, json.dumps(payload, ensure_ascii=False), ts),
             )
         conn.commit()
+
+
+# --------------------------------------------------------------------------- #
+# 图稿换版迁移（动态换版）
+# --------------------------------------------------------------------------- #
+
+def get_migration(request_id: str) -> dict[str, Any] | None:
+    with _lock, _connect() as conn:
+        row = conn.execute(
+            "SELECT request_id,artwork_id,from_artwork,status,response,"
+            "previous_payload,created_at FROM migrations WHERE request_id=?",
+            (request_id,),
+        ).fetchone()
+    if row is None:
+        return None
+    return {
+        "request_id": row["request_id"],
+        "artwork_id": row["artwork_id"],
+        "from_artwork": row["from_artwork"],
+        "status": row["status"],
+        "response": json.loads(row["response"]),
+        "previous_payload": (
+            json.loads(row["previous_payload"]) if row["previous_payload"] else None
+        ),
+        "created_at": row["created_at"],
+    }
+
+
+def apply_migration(
+    *,
+    request_id: str,
+    artwork_id: str,
+    from_artwork: str | None,
+    payload: dict[str, Any],
+    name: str,
+    carried_cuts: list[dict[str, Any]],
+    tip_key: str | None,
+    tip_value: Any = None,
+    blocks: list[dict[str, Any]],
+    response: dict[str, Any],
+) -> dict[str, Any]:
+    """把换版结果一次事务落库。
+
+    同一个 ``request_id`` 已存在时直接返回原记录（``replayed=True``），
+    不再写入第二份迁移记录，也不改动当前图稿与实切进度。
+
+    事务内容：
+    1. 覆盖书写新图稿 payload；
+    2. 用迁移后的有效实切记录、刀尖、重新计算的闭锁替换该稿进度；
+    3. 写入迁移记录（含旧稿 payload 以便审计/回滚）。
+    """
+    ts = now_iso()
+    with _lock, _connect() as conn:
+        existing = conn.execute(
+            "SELECT request_id,artwork_id,from_artwork,status,response,"
+            "previous_payload,created_at FROM migrations WHERE request_id=?",
+            (request_id,),
+        ).fetchone()
+        if existing is not None:
+            return {
+                "request_id": existing["request_id"],
+                "artwork_id": existing["artwork_id"],
+                "from_artwork": existing["from_artwork"],
+                "status": existing["status"],
+                "response": json.loads(existing["response"]),
+                "previous_payload": (
+                    json.loads(existing["previous_payload"])
+                    if existing["previous_payload"] else None
+                ),
+                "created_at": existing["created_at"],
+                "replayed": True,
+            }
+
+        prev_row = conn.execute(
+            "SELECT payload FROM artworks WHERE id=?", (artwork_id,)
+        ).fetchone()
+        previous_payload = json.loads(prev_row["payload"]) if prev_row else None
+
+        conn.execute(
+            "INSERT INTO artworks(id,name,payload,created_at) VALUES(?,?,?,?) "
+            "ON CONFLICT(id) DO UPDATE SET name=excluded.name, "
+            "payload=excluded.payload, created_at=excluded.created_at",
+            (artwork_id, name, json.dumps(payload, ensure_ascii=False), ts),
+        )
+
+        # 旧进度整体清掉，再按迁移结果重建（同一事务内，失败即回滚）
+        conn.execute("DELETE FROM line_cuts WHERE artwork_id=?", (artwork_id,))
+        conn.execute("DELETE FROM report_events WHERE artwork_id=?", (artwork_id,))
+        conn.execute("DELETE FROM tip_state WHERE artwork_id=?", (artwork_id,))
+        conn.execute("DELETE FROM blocks WHERE artwork_id=?", (artwork_id,))
+
+        for cut in carried_cuts:
+            conn.execute(
+                "INSERT INTO line_cuts(artwork_id,line_key,retract_key,"
+                "retract_value,report_count,first_reported_at,last_reported_at) "
+                "VALUES(?,?,?,?,?,?,?)",
+                (
+                    artwork_id,
+                    cut["line_key"],
+                    cut["retract_key"],
+                    json.dumps(cut["retract_value"], ensure_ascii=False),
+                    cut.get("report_count", 1),
+                    cut.get("first_reported_at", ts),
+                    cut.get("last_reported_at", ts),
+                ),
+            )
+            conn.execute(
+                "INSERT INTO report_events(artwork_id,line_key,retract_value,"
+                "duplicate,tip_before,tip_after,note,created_at) "
+                "VALUES(?,?,?,0,NULL,?,?,?)",
+                (
+                    artwork_id, cut["line_key"],
+                    json.dumps(cut["retract_value"], ensure_ascii=False),
+                    cut["retract_key"], "migrated_cut_carried_over", ts,
+                ),
+            )
+
+        if tip_key is not None:
+            conn.execute(
+                "INSERT INTO tip_state(artwork_id,tip_key,tip_value,updated_at) "
+                "VALUES(?,?,?,?)",
+                (artwork_id, tip_key,
+                 json.dumps(tip_value, ensure_ascii=False), ts),
+            )
+
+        for b in blocks:
+            pkey = str(b.get("piece_key") or b.get("piece_id"))
+            stored = dict(b)
+            stored.setdefault("latched", True)
+            conn.execute(
+                "INSERT INTO blocks(artwork_id,piece_key,payload,created_at) "
+                "VALUES(?,?,?,?) ON CONFLICT(artwork_id,piece_key) DO NOTHING",
+                (artwork_id, pkey, json.dumps(stored, ensure_ascii=False), ts),
+            )
+
+        conn.execute(
+            "INSERT INTO migrations(request_id,artwork_id,from_artwork,status,"
+            "response,previous_payload,created_at) VALUES(?,?,?,?,?,?,?)",
+            (
+                request_id, artwork_id, from_artwork, "applied",
+                json.dumps(response, ensure_ascii=False),
+                json.dumps(previous_payload, ensure_ascii=False)
+                if previous_payload is not None else None,
+                ts,
+            ),
+        )
+        conn.commit()
+
+    set_current_artwork(artwork_id)
+    return {
+        "request_id": request_id,
+        "artwork_id": artwork_id,
+        "from_artwork": from_artwork,
+        "status": "applied",
+        "response": response,
+        "previous_payload": previous_payload,
+        "created_at": ts,
+        "replayed": False,
+    }
+
+
+def record_rejected_migration(
+    *,
+    request_id: str,
+    artwork_id: str,
+    from_artwork: str | None,
+    response: dict[str, Any],
+) -> dict[str, Any]:
+    """记录一次被拒的换版请求（不改动任何图稿与实切进度）。
+
+    与成功迁移共用 ``migrations`` 表，保证同一请求号重复提交时直接返回
+    首次的拒绝结果，而不是按事后状态重新判定。
+    """
+    ts = now_iso()
+    with _lock, _connect() as conn:
+        existing = conn.execute(
+            "SELECT response FROM migrations WHERE request_id=?",
+            (request_id,),
+        ).fetchone()
+        if existing is None:
+            conn.execute(
+                "INSERT INTO migrations(request_id,artwork_id,from_artwork,"
+                "status,response,previous_payload,created_at) "
+                "VALUES(?,?,?,?,?,NULL,?)",
+                (
+                    request_id, artwork_id, from_artwork, "rejected",
+                    json.dumps(response, ensure_ascii=False), ts,
+                ),
+            )
+            conn.commit()
+        else:
+            return json.loads(existing["response"])
+    return response
 
 
 def reset_progress(artwork_id: str) -> dict[str, int]:
